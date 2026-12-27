@@ -16,7 +16,15 @@ import {
   normValidation,
   normWind,
 } from "./contract";
-import { computeClimatology, fetchGlobalCells, fetchGlobalMonthly, fetchGlobalRegions, type GlobalCellsPayload } from "./global";
+import {
+  computeClimatology,
+  fetchGlobalCells,
+  fetchGlobalMonthly,
+  fetchGlobalPixels,
+  fetchGlobalRegions,
+  type GlobalCellsPayload,
+  type GlobalPixelsPayload,
+} from "./global";
 import type {
   Bbox,
   CellRow,
@@ -194,9 +202,17 @@ export function loadCells(regionId: string, year: number): Promise<LoadResult<Ce
 export function loadGlobalCells(
   year: number,
   month: number,
-  opts?: { kind?: string; id?: string; bbox?: Bbox | null },
+  opts?: { kind?: string; id?: string; bbox?: Bbox | null; viewport?: Bbox | null },
 ): Promise<LoadResult<GlobalCellsPayload>> {
   return fetchGlobalCells(year, month, opts);
+}
+
+export function loadGlobalPixels(
+  year: number,
+  month: number,
+  bbox: Bbox,
+): Promise<LoadResult<GlobalPixelsPayload>> {
+  return fetchGlobalPixels(year, month, bbox);
 }
 
 /* ---------- Report-alignment files (optional; missing -> empty state) ---------- */

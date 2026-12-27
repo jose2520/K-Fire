@@ -7,7 +7,7 @@
  */
 import { classifyZ } from "./contract";
 import { BASELINE } from "./series";
-import type { Bbox, CellRow, ClimatologyRow, GlobalPlaceRow, LoadResult, MonthlyRow, Region } from "./types";
+import type { Bbox, CellRow, ClimatologyRow, GlobalPlaceRow, LoadResult, MonthlyRow, PixelDetection, Region } from "./types";
 
 /** ISO-3 -> ISO-2 table for major countries (used for flag emojis and Intl.DisplayNames). */
 const ISO3_TO_ISO2: Record<string, string> = {
@@ -332,28 +332,40 @@ export interface GlobalCellsPayload {
   cellSize: number;
   outline: GeoJSON.FeatureCollection | null;
   fitBbox: Bbox | null;
+  mode?: "viewport-l5" | "full-l5" | "full-l4";
+}
+
+export interface GlobalPixelsPayload {
+  pixels: PixelDetection[];
+  totalInView: number;
+  totalModis: number;
+  totalViirs: number;
+  subsampled: boolean;
+  zoomRequired?: boolean;
+  nominalFootprint?: boolean;
 }
 
 const globalCellsCache = new Map<string, Promise<LoadResult<GlobalCellsPayload>>>();
+const globalPixelsCache = new Map<string, Promise<LoadResult<GlobalPixelsPayload>>>();
 
 /**
- * Load harmonized global spatial squares (0.15° HD L5 for countries/states, 0.35°–0.5° L4
- * for megacountries & World) + exact place silhouette outline.
+ * Load harmonized global spatial squares (0.15° HD L5 for countries/states and zoomed-in
+ * viewports on megacountries/WORLD, 0.35° L4 for global/continental overviews) + place outline.
  */
 export function fetchGlobalCells(
   year: number,
   month: number,
-  opts?: { kind?: string; id?: string; bbox?: Bbox | null },
+  opts?: { kind?: string; id?: string; bbox?: Bbox | null; viewport?: Bbox | null },
 ): Promise<LoadResult<GlobalCellsPayload>> {
   const kind = opts?.kind ?? "world";
   const id = opts?.id ?? "";
-  const bKey = opts?.bbox ? opts.bbox.map((v) => v.toFixed(1)).join(",") : "ALL";
-  const cacheKey = `${year}-${month}:${kind}:${id}:${bKey}`;
+  const vKey = opts?.viewport ? opts.viewport.map((v) => v.toFixed(1)).join(",") : "FULL";
+  const cacheKey = `${year}-${month}:${kind}:${id}:${vKey}`;
   let p = globalCellsCache.get(cacheKey);
   if (!p) {
     const qs = new URLSearchParams({ year: String(year), month: String(month), kind });
     if (id) qs.set("id", id);
-    if (opts?.bbox) qs.set("bbox", opts.bbox.join(","));
+    if (opts?.viewport) qs.set("viewport", opts.viewport.map((v) => v.toFixed(3)).join(","));
     p = fetch(`/api/global-cells?${qs.toString()}`)
       .then(async (res): Promise<LoadResult<GlobalCellsPayload>> => {
         if (res.status === 404) return { status: "missing" };
@@ -367,6 +379,7 @@ export function fetchGlobalCells(
             cellSize: typeof raw.cellSize === "number" ? raw.cellSize : 0.35,
             outline: raw.outline ?? null,
             fitBbox: raw.fitBbox ?? null,
+            mode: raw.mode,
           },
         };
       })
@@ -374,7 +387,60 @@ export function fetchGlobalCells(
         status: "error",
         message: err instanceof Error ? err.message : String(err),
       }));
+    if (globalCellsCache.size > 60) {
+      const oldest = globalCellsCache.keys().next().value;
+      if (oldest) globalCellsCache.delete(oldest);
+    }
     globalCellsCache.set(cacheKey, p);
+  }
+  return p;
+}
+
+/**
+ * Load real MODIS (~1 km) and VIIRS (375 m) pixel footprints for any zoomed-in viewport
+ * worldwide from the open Apache 2.0 Fire Harmony / NASA FIRMS Parquet archive.
+ */
+export function fetchGlobalPixels(
+  year: number,
+  month: number,
+  bbox: Bbox,
+): Promise<LoadResult<GlobalPixelsPayload>> {
+  const bKey = bbox.map((v) => v.toFixed(2)).join(",");
+  const cacheKey = `${year}-${month}:${bKey}`;
+  let p = globalPixelsCache.get(cacheKey);
+  if (!p) {
+    const qs = new URLSearchParams({
+      year: String(year),
+      month: String(month),
+      bbox: bbox.map((v) => v.toFixed(3)).join(","),
+    });
+    p = fetch(`/api/global-pixels?${qs.toString()}`)
+      .then(async (res): Promise<LoadResult<GlobalPixelsPayload>> => {
+        if (res.status === 404) return { status: "missing" };
+        if (!res.ok) return { status: "error", message: `HTTP ${res.status}` };
+        const raw = (await res.json()) as GlobalPixelsPayload;
+        return {
+          status: "ok",
+          data: {
+            pixels: Array.isArray(raw.pixels) ? raw.pixels : [],
+            totalInView: raw.totalInView ?? 0,
+            totalModis: raw.totalModis ?? 0,
+            totalViirs: raw.totalViirs ?? 0,
+            subsampled: Boolean(raw.subsampled),
+            zoomRequired: raw.zoomRequired,
+            nominalFootprint: raw.nominalFootprint,
+          },
+        };
+      })
+      .catch((err): LoadResult<GlobalPixelsPayload> => ({
+        status: "error",
+        message: err instanceof Error ? err.message : String(err),
+      }));
+    if (globalPixelsCache.size > 40) {
+      const oldest = globalPixelsCache.keys().next().value;
+      if (oldest) globalPixelsCache.delete(oldest);
+    }
+    globalPixelsCache.set(cacheKey, p);
   }
   return p;
 }

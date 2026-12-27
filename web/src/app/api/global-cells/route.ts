@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { cellToLatLng, cellToParent, cellsToMultiPolygon, getResolution } from "h3-js";
+import { cellToLatLng, cellToParent, cellsToMultiPolygon, getResolution, latLngToCell } from "h3-js";
 import { parquetRead } from "hyparquet";
 import { compressors } from "hyparquet-compressors";
 import type { Bbox, CellRow } from "@/lib/types";
@@ -7,20 +7,24 @@ import type { Bbox, CellRow } from "@/lib/types";
 export const runtime = "nodejs";
 
 /**
- * High-resolution global spatial harmonization API backed by the open Apache 2.0
+ * Multi-resolution global spatial harmonization API backed by the open Apache 2.0
  * Fire Harmony / NASA FIRMS Parquet datasets, snapped into Colombia-identical regular
  * square grids so zooming in smoothly reveals finer non-overlapping squares everywhere on Earth:
  *
- *  - Countries & states with <= 14 L1 partitions (e.g. Venezuela, Argentina, Chile, Mexico,
- *    Peru, Spain, France, Italy, Indonesia, and EVERY state/province worldwide):
- *      reads H3 Level-5 (~10–15 km) Parquet partitions -> 0.15° square grid (0.5° zoomed out -> 0.15° zoomed in).
- *  - Megacountries (> 14 L1 partitions: Brazil, USA, Russia, Canada, China, Australia),
- *    continents, and WORLD:
- *      reads H3 Level-4 (~35 km) quarterly Parquet files -> 0.35° square grid (0.5° zoomed out -> 0.35° zoomed in).
+ *  - Viewport HD zoom (`viewport=w,s,e,n` when zoomed in >= 5 on WORLD, continents, or megacountries):
+ *      dynamically reads ONLY the H3 Level-5 (~15 km) partitions overlapping the visible viewport
+ *      -> crisp 0.15° squares anywhere on Earth!
+ *  - Countries & states with <= 14 L1 partitions (Venezuela, Argentina, Chile, Mexico, Peru, Spain,
+ *    France, Italy, Indonesia, and every state/province worldwide):
+ *      reads H3 Level-5 Parquet partitions -> 0.15° square grid (0.5° zoomed out -> 0.15° zoomed in).
+ *  - Unzoomed megacountries (> 14 L1 partitions: Brazil, USA, Russia, Canada, China, Australia),
+ *    continents, and WORLD overview:
+ *      reads H3 Level-4 (~35 km) quarterly Parquet files -> 0.35° square grid.
  */
 const BASE = "https://warren-530.github.io/fire-harmony/data";
 const TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_L1_PARTITIONS_FOR_L5 = 14;
+const MAX_VIEWPORT_L1 = 10;
 const ALLOWED_KINDS = new Set(["world", "continent", "country", "state"]);
 const SAFE_KEY = /^[A-Za-z0-9_-]{1,80}$/;
 
@@ -214,7 +218,7 @@ async function getL5Partition(l1: string, relPath: string): Promise<CompactRow[]
   const hit = l5PartCache.get(l1);
   if (hit && now - hit.ts < TTL_MS) return hit.rows;
   const rows = (await readParquetCompact(`${BASE}/${relPath}`)) ?? [];
-  if (l5PartCache.size >= 40) {
+  if (l5PartCache.size >= 80) {
     const oldest = l5PartCache.keys().next().value;
     if (oldest) l5PartCache.delete(oldest);
   }
@@ -284,6 +288,47 @@ function snapToSquareGrid(
   return out;
 }
 
+function parseViewport(raw: string | null): Bbox | null {
+  if (!raw) return null;
+  const parts = raw.split(",").map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return null;
+  const w = Math.max(-180, Math.min(180, parts[0]));
+  const s = Math.max(-85, Math.min(85, parts[1]));
+  const e = Math.max(-180, Math.min(180, parts[2]));
+  const n = Math.max(-85, Math.min(85, parts[3]));
+  if (e <= w || n <= s) return null;
+  return [w, s, e, n];
+}
+
+/** Find all H3 Level-1 partitions overlapping a zoomed-in map viewport, sorted nearest to viewport center. */
+function viewportL1Regions(vp: Bbox, available: Record<string, string>, restrictTo?: string[] | null): string[] {
+  const [w, s, e, n] = vp;
+  const restrict = restrictTo ? new Set(restrictTo) : null;
+  const seen = new Set<string>();
+  const steps = 7;
+  for (let iy = 0; iy <= steps; iy++) {
+    const lat = s + ((n - s) * iy) / steps;
+    for (let ix = 0; ix <= steps; ix++) {
+      const lon = w + ((e - w) * ix) / steps;
+      try {
+        const l1 = latLngToCell(lat, lon, 1);
+        if (available[l1] && (!restrict || restrict.has(l1))) seen.add(l1);
+      } catch {
+        /* ignore pole edge */
+      }
+    }
+  }
+  const cLat = (s + n) / 2;
+  const cLon = (w + e) / 2;
+  return [...seen]
+    .sort((a, b) => {
+      const [la, loa] = latLonOf(a);
+      const [lb, lob] = latLonOf(b);
+      return (la - cLat) ** 2 + (loa - cLon) ** 2 - ((lb - cLat) ** 2 + (lob - cLon) ** 2);
+    })
+    .slice(0, MAX_VIEWPORT_L1);
+}
+
 export async function GET(req: Request) {
   const sp = new URL(req.url).searchParams;
   const year = Number(sp.get("year"));
@@ -295,9 +340,41 @@ export async function GET(req: Request) {
   const kind = sp.get("kind") ?? "world";
   const id = sp.get("id") ?? "";
   const validPlace = kind !== "world" && ALLOWED_KINDS.has(kind) && SAFE_KEY.test(webKey(id));
+  const viewport = parseViewport(sp.get("viewport"));
 
   try {
     const placeOutline = validPlace ? await getOutline(kind, id) : null;
+
+    // Strategy 0: Viewport-adaptive HD Level-5 (~15 km -> 0.15° squares) for zoomed-in views on
+    // WORLD, continents, and megacountries (Brazil, USA, Russia, Canada, China, Australia, etc.).
+    const isViewportZoom =
+      viewport != null &&
+      viewport[2] - viewport[0] <= 42 &&
+      viewport[3] - viewport[1] <= 30;
+
+    if (isViewportZoom && viewport) {
+      const idx = await getL5Index();
+      const l1s = viewportL1Regions(viewport, idx, placeOutline ? placeOutline.regions : null);
+      const parts = await Promise.all(l1s.map((r) => getL5Partition(r, idx[r])));
+      const [w, s, e, n] = viewport;
+      const pad = 0.3;
+      const matched: { h3: string; h: number }[] = [];
+      for (const rows of parts) {
+        for (let i = 0; i < rows.length; i++) {
+          const row = rows[i];
+          if (row.yr !== year || row.mo !== month) continue;
+          const [lat, lon] = latLonOf(row.h3);
+          if (lat < s - pad || lat > n + pad || lon < w - pad || lon > e + pad) continue;
+          if (placeOutline && !belongsToOutline(row.h3, 5, placeOutline)) continue;
+          matched.push({ h3: row.h3, h: row.h });
+        }
+      }
+      const cells = snapToSquareGrid(matched, year, month, 0.15);
+      return NextResponse.json(
+        { cells, cellSize: 0.15, outline: null, fitBbox: null, mode: "viewport-l5" },
+        { status: 200, headers: { "Cache-Control": "public, max-age=1800, s-maxage=43200" } },
+      );
+    }
 
     // Strategy 1: True high-resolution H3 Level-5 (~15 km) -> 0.15° square mosaic (same feel as Colombia!)
     // Used for countries & states touching <= 14 L1 partitions (Venezuela, Argentina, Chile, Mexico, Peru, Spain, all states...)
@@ -323,7 +400,7 @@ export async function GET(req: Request) {
       }
       const cells = snapToSquareGrid(matched, year, month, 0.15);
       return NextResponse.json(
-        { cells, cellSize: 0.15, outline: placeOutline.outline, fitBbox: placeOutline.fitBbox },
+        { cells, cellSize: 0.15, outline: placeOutline.outline, fitBbox: placeOutline.fitBbox, mode: "full-l5" },
         { status: 200, headers: { "Cache-Control": "public, max-age=3600, s-maxage=86400" } },
       );
     }
@@ -359,7 +436,7 @@ export async function GET(req: Request) {
     const step = 0.35;
     const cells = snapToSquareGrid(matched, year, month, step);
     return NextResponse.json(
-      { cells, cellSize: step, outline: placeOutline?.outline ?? null, fitBbox: placeOutline?.fitBbox ?? null },
+      { cells, cellSize: step, outline: placeOutline?.outline ?? null, fitBbox: placeOutline?.fitBbox ?? null, mode: "full-l4" },
       { status: 200, headers: { "Cache-Control": "public, max-age=3600, s-maxage=86400" } },
     );
   } catch {
