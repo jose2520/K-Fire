@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { classifyZ, footprintRing, normMonthly, phaseFromOni } from "../contract";
 import { monthlyToCsv } from "../csv";
-import { computeClimatology, convertGlobalSeries, countryFlag, iso2Of } from "../global";
+import { computeClimatology, computeGlobalEnso, convertGlobalSeries, countryFlag, iso2Of } from "../global";
 import { anomaly, displayValue, metricValue, peakMonth, percentileRank, recordYear, yearTotals } from "../series";
-import type { MonthlyRow } from "../types";
+import type { MonthlyRow, OniRow } from "../types";
 
 const sampleRows: MonthlyRow[] = [
   { year: 2003, month: 2, raw_modis: 100, raw_viirs: null, harmonized: 400, harmonized_p5: 350, harmonized_p95: 450, source: "MODIS_AQUA", factor: 4.0, regime: "R2", frp_raw_modis: 1200, frp_raw_viirs: null, frp_harmonized: 3100, z: -0.2, z_class: "normal" },
@@ -94,4 +94,41 @@ test("global: ISO flags and global series conversion preserve missing months and
   const missing = rows.find((r) => r.year === 2026 && r.month === 11);
   assert.equal(missing?.harmonized, null);
   assert.equal(missing?.z, null);
+});
+
+test("global: computeGlobalEnso recovers lag, positive correlation, and phase means", () => {
+  const oni: OniRow[] = [];
+  const monthly: MonthlyRow[] = [];
+  for (let i = 0; i < 60; i++) {
+    const year = 2015 + Math.floor(i / 12);
+    const month = (i % 12) + 1;
+    const val = Math.sin(i / 4) * 1.6;
+    oni.push({ year, month, oni: val, phase: phaseFromOni(val) });
+  }
+  // Fire anomaly tracks ONI led by 2 months.
+  for (let i = 2; i < 60; i++) {
+    const year = 2015 + Math.floor(i / 12);
+    const month = (i % 12) + 1;
+    const z = (oni[i - 2].oni ?? 0) * 0.9;
+    monthly.push({
+      year,
+      month,
+      raw_modis: 10,
+      raw_viirs: 40,
+      harmonized: 40,
+      harmonized_p5: null,
+      harmonized_p95: null,
+      source: "VIIRS",
+      factor: 1,
+      regime: "R3",
+      z,
+      z_class: classifyZ(z),
+    });
+  }
+  const enso = computeGlobalEnso(monthly, oni);
+  assert.ok(enso);
+  assert.equal(enso.best_lag, 2);
+  assert.ok((enso.r ?? 0) > 0.95);
+  assert.ok((enso.p ?? 1) < 0.001);
+  assert.ok((enso.mean_z_el_nino ?? 0) > (enso.mean_z_la_nina ?? 0));
 });

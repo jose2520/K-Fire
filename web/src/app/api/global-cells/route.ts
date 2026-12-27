@@ -34,7 +34,6 @@ interface OutlineCacheEntry {
   cells: Set<string>;
   resolutions: number[];
   regions: string[];
-  outline: GeoJSON.FeatureCollection;
   fitBbox: Bbox | null;
   ts: number;
 }
@@ -116,10 +115,12 @@ function smartBbox(multiPoly: number[][][][]): Bbox | null {
   const mainCy = (main.s + main.n) / 2;
 
   let w = main.w, s = main.s, e = main.e, n = main.n;
+  const maxDx = Math.max(4, Math.min(18, (main.e - main.w) * 0.65));
+  const maxDy = Math.max(3, Math.min(14, (main.n - main.s) * 0.65));
   for (const p of polys.slice(1)) {
     const cx = (p.w + p.e) / 2;
     const cy = (p.s + p.n) / 2;
-    if (Math.abs(cx - mainCx) < 42 && Math.abs(cy - mainCy) < 28) {
+    if (Math.abs(cx - mainCx) < maxDx && Math.abs(cy - mainCy) < maxDy) {
       if (p.w < w) w = p.w;
       if (p.e > e) e = p.e;
       if (p.s < s) s = p.s;
@@ -167,20 +168,13 @@ async function getOutline(kind: string, id: string): Promise<OutlineCacheEntry |
     multi = [];
   }
 
-  const features: GeoJSON.Feature[] = [];
-  for (const poly of multi) {
-    const outer = poly[0];
-    if (outer && outer.length >= 4) {
-      features.push({ type: "Feature", properties: {}, geometry: { type: "LineString", coordinates: outer } });
-    }
-  }
+  const fitBbox = smartBbox(multi);
 
   const entry: OutlineCacheEntry = {
     cells,
     resolutions: [...resSet].sort((a, b) => b - a),
     regions: Array.isArray(raw.regions) ? raw.regions : [],
-    outline: { type: "FeatureCollection", features },
-    fitBbox: smartBbox(multi),
+    fitBbox,
     ts: now,
   };
   if (outlineCache.size >= 240) {
@@ -252,6 +246,57 @@ function belongsToOutline(h3: string, h3Res: number, outline: OutlineCacheEntry)
   return false;
 }
 
+const BASELINE_START = 2003;
+const BASELINE_END = 2022;
+const BASELINE_YEARS = BASELINE_END - BASELINE_START + 1;
+const CACHE_HEADER =
+  process.env.NODE_ENV === "production" ? "public, max-age=600, s-maxage=43200" : "no-store";
+
+/**
+ * Compute exact 2003–2022 calendar-month baseline median per snapped square from
+ * the already-cached L5 rows in RAM (zeros counted for inactive baseline years).
+ */
+function baselineMedians(
+  parts: CompactRow[][],
+  month: number,
+  step: number,
+  activeKeys: Set<string>,
+): Map<string, number> {
+  const byCellYear = new Map<string, Map<number, number>>();
+  for (const rows of parts) {
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (row.mo !== month || row.yr < BASELINE_START || row.yr > BASELINE_END) continue;
+      const [lat, lon] = latLonOf(row.h3);
+      const glon = Math.round((Math.floor(lon / step) * step + step / 2) * 1000) / 1000;
+      const glat = Math.round((Math.floor(lat / step) * step + step / 2) * 1000) / 1000;
+      const key = `${step}_${glon}_${glat}`;
+      if (!activeKeys.has(key)) continue;
+      let yrMap = byCellYear.get(key);
+      if (!yrMap) {
+        yrMap = new Map<number, number>();
+        byCellYear.set(key, yrMap);
+      }
+      yrMap.set(row.yr, (yrMap.get(row.yr) ?? 0) + row.h);
+    }
+  }
+  const medians = new Map<string, number>();
+  for (const key of activeKeys) {
+    const yrMap = byCellYear.get(key);
+    if (!yrMap || yrMap.size === 0) {
+      medians.set(key, 0);
+      continue;
+    }
+    const vals: number[] = [];
+    for (let y = BASELINE_START; y <= BASELINE_END; y++) vals.push(yrMap.get(y) ?? 0);
+    vals.sort((a, b) => a - b);
+    const mid = BASELINE_YEARS / 2;
+    const med = (vals[mid - 1] + vals[mid]) / 2;
+    medians.set(key, Math.round(med * 100) / 100);
+  }
+  return medians;
+}
+
 /**
  * Snap H3 cell centers cleanly onto a regular, non-overlapping square grid of `step` degrees
  * (exact same spatial pattern as Colombia's 0.1° square mosaic).
@@ -261,6 +306,7 @@ function snapToSquareGrid(
   year: number,
   month: number,
   step: number,
+  partsForBaseline?: CompactRow[][],
 ): CellRow[] {
   const agg = new Map<string, { lon: number; lat: number; h: number }>();
   for (let i = 0; i < items.length; i++) {
@@ -273,6 +319,10 @@ function snapToSquareGrid(
     if (prev) prev.h += h;
     else agg.set(key, { lon: glon, lat: glat, h });
   }
+  const medians =
+    partsForBaseline && agg.size > 0
+      ? baselineMedians(partsForBaseline, month, step, new Set(agg.keys()))
+      : null;
   const out: CellRow[] = [];
   for (const [cell, v] of agg.entries()) {
     out.push({
@@ -282,7 +332,7 @@ function snapToSquareGrid(
       year,
       month,
       harmonized: Math.round(v.h * 100) / 100,
-      median: null,
+      median: medians ? (medians.get(cell) ?? 0) : null,
     });
   }
   return out;
@@ -369,10 +419,10 @@ export async function GET(req: Request) {
           matched.push({ h3: row.h3, h: row.h });
         }
       }
-      const cells = snapToSquareGrid(matched, year, month, 0.15);
+      const cells = snapToSquareGrid(matched, year, month, 0.15, parts);
       return NextResponse.json(
-        { cells, cellSize: 0.15, outline: null, fitBbox: null, mode: "viewport-l5" },
-        { status: 200, headers: { "Cache-Control": "public, max-age=1800, s-maxage=43200" } },
+        { cells, cellSize: 0.15, fitBbox: null, mode: "viewport-l5" },
+        { status: 200, headers: { "Cache-Control": CACHE_HEADER } },
       );
     }
 
@@ -398,10 +448,10 @@ export async function GET(req: Request) {
           matched.push({ h3: row.h3, h: row.h });
         }
       }
-      const cells = snapToSquareGrid(matched, year, month, 0.15);
+      const cells = snapToSquareGrid(matched, year, month, 0.15, parts);
       return NextResponse.json(
-        { cells, cellSize: 0.15, outline: placeOutline.outline, fitBbox: placeOutline.fitBbox, mode: "full-l5" },
-        { status: 200, headers: { "Cache-Control": "public, max-age=3600, s-maxage=86400" } },
+        { cells, cellSize: 0.15, fitBbox: placeOutline.fitBbox, mode: "full-l5" },
+        { status: 200, headers: { "Cache-Control": CACHE_HEADER } },
       );
     }
 
@@ -436,8 +486,8 @@ export async function GET(req: Request) {
     const step = 0.35;
     const cells = snapToSquareGrid(matched, year, month, step);
     return NextResponse.json(
-      { cells, cellSize: step, outline: placeOutline?.outline ?? null, fitBbox: placeOutline?.fitBbox ?? null, mode: "full-l4" },
-      { status: 200, headers: { "Cache-Control": "public, max-age=3600, s-maxage=86400" } },
+      { cells, cellSize: step, fitBbox: placeOutline?.fitBbox ?? null, mode: "full-l4" },
+      { status: 200, headers: { "Cache-Control": CACHE_HEADER } },
     );
   } catch {
     return NextResponse.json({ error: "upstream_unreachable" }, { status: 502 });

@@ -13,13 +13,13 @@ import { Switch } from "@/components/hud/Counters";
 import { useRegionAnalytics } from "@/lib/analytics";
 import { downloadText, monthlyToCsv } from "@/lib/csv";
 import { loadOni } from "@/lib/data";
-import { countryFlag } from "@/lib/global";
+import { countryFlag, fetchGlobalPlaces } from "@/lib/global";
 import { useI18n } from "@/lib/i18n";
 import { FIRE_GRADIENT, getThemePalette } from "@/lib/palette";
 import { displayValue, fmt, fmtSigned, hasMetric, key } from "@/lib/series";
 import { useLoad, useRegion, useStore } from "@/lib/store";
 import { useTheme } from "@/lib/theme";
-import type { CalendarMetric, DisplayMode, EnsoPhase, OniRow, ZClass } from "@/lib/types";
+import type { CalendarMetric, DisplayMode, EnsoPhase, OniRow, Region, ZClass } from "@/lib/types";
 
 export function ModeToggle({
   mode,
@@ -297,10 +297,14 @@ export function CalendarPanel() {
                     <dd className="text-right text-[var(--text-2)]">{fmt(row.raw_viirs, 0)}</dd>
                     <dt className="text-[var(--text-3)]">{t("harmonized")}</dt>
                     <dd className="text-right font-semibold text-[var(--sci)]">{fmt(row.harmonized, 1)}</dd>
-                    <dt className="text-[var(--text-3)]">{t("uncertainty")}</dt>
-                    <dd className="text-right text-[var(--text-3)]">
-                      {fmt(row.harmonized_p5, 1)}–{fmt(row.harmonized_p95, 1)}
-                    </dd>
+                    {row.harmonized_p5 != null && row.harmonized_p95 != null && (
+                      <>
+                        <dt className="text-[var(--text-3)]">{t("uncertainty")}</dt>
+                        <dd className="text-right text-[var(--text-3)]">
+                          {fmt(row.harmonized_p5, 1)}–{fmt(row.harmonized_p95, 1)}
+                        </dd>
+                      </>
+                    )}
                     {an?.diff != null && (
                       <>
                         <dt className="text-[var(--text-3)]">Δ</dt>
@@ -317,12 +321,12 @@ export function CalendarPanel() {
 
           <div className="flex min-w-0 flex-col gap-3">
             <div role="tablist" className="flex gap-5 border-b border-[var(--line)]">
-              {(region?.origin === "global" ? (["series", "event"] as const) : (["series", "event", "ranking"] as const)).map((k) => (
+              {(["series", "event", "ranking"] as const).map((k) => (
                 <button
                   key={k}
                   role="tab"
-                  aria-selected={(region?.origin === "global" && tab === "ranking" ? "series" : tab) === k}
-                  className={`font-display -mb-px h-9 border-b-2 text-[13.5px] whitespace-nowrap transition-all duration-180 cursor-pointer ${(region?.origin === "global" && tab === "ranking" ? "series" : tab) === k
+                  aria-selected={tab === k}
+                  className={`font-display -mb-px h-9 border-b-2 text-[13.5px] whitespace-nowrap transition-all duration-180 cursor-pointer ${tab === k
                     ? "border-[var(--sci)] font-bold text-[var(--sci)] drop-shadow-[0_0_8px_var(--sci-soft)]"
                     : "border-transparent font-medium text-[var(--text-3)] hover:text-[var(--text-1)]"
                     }`}
@@ -332,10 +336,14 @@ export function CalendarPanel() {
                 </button>
               ))}
             </div>
-            {(region?.origin === "global" && tab === "ranking" ? "series" : tab) === "series" ? (
+            {tab === "series" ? (
               <TimeSeries rows={a.rows} mode={state.mode} regionId={state.regionId ?? undefined} />
             ) : tab === "ranking" ? (
-              sel && region ? <RankingPanel country={region.country} year={sel.year} month={sel.month} /> : null
+              region?.origin === "global" ? (
+                <GlobalSubregionRanking region={region} />
+              ) : sel && region ? (
+                <RankingPanel country={region.country} year={sel.year} month={sel.month} />
+              ) : null
             ) : sel ? (
               <EventMode
                 rows={a.rows}
@@ -352,6 +360,102 @@ export function CalendarPanel() {
         </div>
       )}
     </section>
+  );
+}
+
+function GlobalSubregionRanking({ region }: { region: Region }) {
+  const { lang } = useI18n();
+  const { dispatch } = useStore();
+  const res = useLoad("global-places", fetchGlobalPlaces);
+  const rows = useMemo(() => {
+    if (res?.status !== "ok") return [];
+    const all = res.data.rows;
+    const scoreOf = (r: (typeof all)[number]) => r.ytd ?? r.mean_per_year ?? 0;
+    if (region.kind === "world") {
+      return all.filter((r) => r.kind === "country").sort((a, b) => scoreOf(b) - scoreOf(a)).slice(0, 18);
+    }
+    if (region.kind === "continent") {
+      return all
+        .filter((r) => r.kind === "country" && r.continent === (region.global_id ?? region.name))
+        .sort((a, b) => scoreOf(b) - scoreOf(a))
+        .slice(0, 20);
+    }
+    const iso3 = region.kind === "state" ? region.country : (region.global_id ?? region.id);
+    const states = all.filter((r) => r.kind === "state" && r.iso3 === iso3);
+    return states.sort((a, b) => scoreOf(b) - scoreOf(a)).slice(0, 20);
+  }, [res, region]);
+
+  const maxVal = Math.max(1, ...rows.map((r) => r.ytd ?? r.mean_per_year ?? 0));
+
+  return (
+    <div className="flex min-w-0 flex-col gap-2">
+      <div>
+        <p className="text-[13px] font-medium text-[var(--text-1)]">
+          {region.kind === "world" || region.kind === "continent"
+            ? lang === "es"
+              ? `Países más activos · ${region.name}`
+              : `Most active countries · ${region.name}`
+            : lang === "es"
+              ? `Estados / provincias más activos · ${region.country_name ?? region.name}`
+              : `Most active states / provinces · ${region.country_name ?? region.name}`}
+        </p>
+        <p className="t-caption mt-0.5">
+          {lang === "es"
+            ? "Actividad acumulada armonizada eq. VIIRS (Fire Harmony). Haz clic en cualquier fila para abrirla en el mapa."
+            : "Year-to-date harmonized VIIRS-eq. activity (Fire Harmony). Click any row to jump directly to it on the map."}
+        </p>
+      </div>
+      {res == null ? (
+        <p className="t-caption py-2">{lang === "es" ? "Cargando…" : "Loading…"}</p>
+      ) : rows.length === 0 ? (
+        <p className="t-caption py-2">
+          {lang === "es" ? "Sin subregiones administrativas con actividad registrada." : "No administrative subregions with recorded activity."}
+        </p>
+      ) : (
+        <table className="num w-full text-xs">
+          <thead className="text-[var(--text-3)]">
+            <tr>
+              <th className="w-6 py-1 text-left font-normal">#</th>
+              <th className="text-left font-normal">{lang === "es" ? "Subregión" : "Subregion"}</th>
+              <th className="w-[30%] text-left font-normal">{lang === "es" ? "Acumulado año" : "Year to date"}</th>
+              <th className="text-right font-normal">{lang === "es" ? "Vs normal" : "Vs normal"}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((r, i) => {
+              const label = r.kind === "state" && r.name.includes(", ") ? r.name.slice(0, r.name.lastIndexOf(", ")) : r.name;
+              const active = r.id === region.id;
+              const val = r.ytd ?? r.mean_per_year ?? 0;
+              const pct = r.ytd_ratio != null ? (r.ytd_ratio - 1) * 100 : null;
+              return (
+                <tr
+                  key={r.id}
+                  onClick={() => dispatch({ type: "selectRegion", regionId: r.id })}
+                  className={`cursor-pointer border-t border-[var(--line)] transition-colors duration-150 hover:bg-[var(--surface-hover)] ${active ? "bg-[var(--sci-soft)]" : ""}`}
+                >
+                  <td className="py-1.5 text-[var(--text-3)]">{i + 1}</td>
+                  <td className="max-w-[10rem] truncate pr-2 font-medium text-[var(--text-1)]">{label}</td>
+                  <td className="pr-2">
+                    <span className="flex items-center gap-2">
+                      <span className="relative h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--ink-3)]" aria-hidden>
+                        <span
+                          className="absolute inset-y-0 left-0 rounded-full bg-[var(--sci)]"
+                          style={{ width: `${Math.max(3, Math.min(100, (val / maxVal) * 100))}%` }}
+                        />
+                      </span>
+                      <span className="w-12 text-right text-[var(--text-1)]">{fmt(val, 0)}</span>
+                    </span>
+                  </td>
+                  <td className={`text-right font-mono ${pct != null && pct > 20 ? "text-[#ff6b4a]" : pct != null && pct < -20 ? "text-[var(--sci)]" : "text-[var(--text-2)]"}`}>
+                    {pct != null ? `${pct >= 0 ? "+" : ""}${fmt(pct, 0)}%` : "—"}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      )}
+    </div>
   );
 }
 

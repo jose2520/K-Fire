@@ -8,7 +8,7 @@ import { DataState } from "./DataState";
 import { EChart, type EChartsOption } from "@/components/calendar/EChart";
 import { useRegionAnalytics } from "@/lib/analytics";
 import { ALERT_THRESHOLDS } from "@/lib/contract";
-import { loadForecast } from "@/lib/data";
+import { loadForecast, loadGlobalOutlook } from "@/lib/data";
 import { useI18n, type Lang } from "@/lib/i18n";
 import { ALERT, getThemePalette, type ThemePalette } from "@/lib/palette";
 import { fmt } from "@/lib/series";
@@ -52,7 +52,14 @@ const COPY = {
     noOutlook: "No outlook published for this region.",
     unit: "fire cell-days, VIIRS S-NPP equivalent (estimated)",
     worst: "Strongest outlook signal",
-    globalNote: "SARIMA seasonal forecasts are published for K-Fire's native HD Colombia regions (35 regions). Open Colombia or Vichada to inspect the 2001–2015 → 2016+ backtest and 3-month experimental outlook.",
+    globalNote: "SARIMA backtests are published for K-Fire's 35 Colombia HD regions; below is the published 3-month global statistical outlook (Fire Harmony / NASA FIRMS climatic-driver model).",
+    globalNoOutlook: "No 3-month statistical outlook is published for this region yet (insufficient seasonal signal). Open Colombia or Vichada for the full SARIMA backtest.",
+    globalModelName: "Global Climatic-Driver Logistic Outlook (Fire Harmony)",
+    globalProb: "P(above normal)",
+    globalClim: "Normal baseline",
+    globalBss: "Skill (BSS)",
+    globalTested: "Out-of-sample months",
+    globalExplain: "Probability that monthly harmonized fire activity exceeds the regional median, tested out-of-sample across historical months. Positive Brier Skill Score (BSS) beats climatology.",
     openVichada: "Open Vichada (CO-VID)",
     openColombia: "Open Colombia (CO)",
   },
@@ -91,7 +98,14 @@ const COPY = {
     noOutlook: "No hay perspectiva publicada para esta región.",
     unit: "celdas-día con fuego, equivalente VIIRS S-NPP (estimado)",
     worst: "Señal más fuerte de la perspectiva",
-    globalNote: "Los pronósticos estacionales SARIMA están publicados para las regiones HD nativas de Colombia (35 regiones). Abre Colombia o Vichada para ver el backtest 2001–2015 → 2016+ y la perspectiva a 3 meses.",
+    globalNote: "Los backtests SARIMA están publicados para las 35 regiones HD nativas de Colombia; abajo se muestra la perspectiva estadística global a 3 meses (modelo climático Fire Harmony / NASA FIRMS).",
+    globalNoOutlook: "Aún no hay perspectiva estadística a 3 meses publicada para esta región (señal estacional insuficiente). Abre Colombia o Vichada para ver el backtest SARIMA completo.",
+    globalModelName: "Perspectiva Logística Climática Global (Fire Harmony)",
+    globalProb: "P(sobre lo normal)",
+    globalClim: "Base climatológica",
+    globalBss: "Habilidad (BSS)",
+    globalTested: "Meses validados",
+    globalExplain: "Probabilidad de que la actividad mensual armonizada supere la mediana regional, validada fuera de muestra. Un Brier Skill Score (BSS) positivo supera a la climatología.",
     openVichada: "Abrir Vichada (CO-VID)",
     openColombia: "Abrir Colombia (CO)",
   },
@@ -302,11 +316,23 @@ export function LabView() {
   const a = useRegionAnalytics();
   const isGlobal = region?.origin === "global";
   const res = useLoad(state.regionId && !isGlobal ? `forecast:${state.regionId}` : null, () => loadForecast(state.regionId!));
+  const gRes = useLoad(state.regionId && isGlobal ? `global-outlook:${state.regionId}` : null, () => loadGlobalOutlook(state.regionId!));
   const f = res?.status === "ok" ? res.data : null;
-  const worst: AlertLevel | null = f?.outlook.some((o) => o.alert === "red")
-    ? "red"
-    : f?.outlook.some((o) => o.alert === "yellow")
-      ? "yellow"
+  const gOutlook = gRes?.status === "ok" ? gRes.data : null;
+  const gAlert = (p: number): AlertLevel | null =>
+    p > ALERT_THRESHOLDS.red ? "red" : p > ALERT_THRESHOLDS.yellow ? "yellow" : null;
+  const worst: AlertLevel | null = f
+    ? f.outlook.some((o) => o.alert === "red")
+      ? "red"
+      : f.outlook.some((o) => o.alert === "yellow")
+        ? "yellow"
+        : null
+    : gOutlook
+      ? gOutlook.some((o) => gAlert(o.p) === "red")
+        ? "red"
+        : gOutlook.some((o) => gAlert(o.p) === "yellow")
+          ? "yellow"
+          : null
       : null;
   const iv = f?.metrics.interval ?? 0.8;
   const trainEnd = f?.metrics.train_end;
@@ -329,7 +355,7 @@ export function LabView() {
             </p>
           )}
         </div>
-        {f && f.outlook.length > 0 && (
+        {((f && f.outlook.length > 0) || (gOutlook && gOutlook.length > 0)) && (
           <div className="flex items-center gap-2 text-[12px]">
             <span className="t-caption">{c.worst}</span>
             <AlertBadge level={worst} c={c} />
@@ -342,9 +368,9 @@ export function LabView() {
         {c.experimental}
       </p>
 
-      {!state.regionId || isGlobal ? (
+      {!state.regionId ? (
         <div className="stat-card mt-5 flex flex-col gap-3 p-4">
-          <p className="text-[13.5px] text-[var(--text-2)]">{isGlobal ? c.globalNote : c.pick}</p>
+          <p className="text-[13.5px] text-[var(--text-2)]">{c.pick}</p>
           <div className="flex flex-wrap gap-2">
             <button type="button" className="btn btn-primary !h-8.5 !px-3.5 text-xs" onClick={() => dispatch({ type: "selectRegion", regionId: "CO-VID" })}>
               {c.openVichada}
@@ -353,6 +379,81 @@ export function LabView() {
               {c.openColombia}
             </button>
           </div>
+        </div>
+      ) : isGlobal ? (
+        <div className="mt-5 flex flex-col gap-5">
+          {gRes == null ? (
+            <p className="t-caption">{c.globalModelName}…</p>
+          ) : !gOutlook || gOutlook.length === 0 ? (
+            <div className="stat-card flex flex-col gap-3 p-4">
+              <p className="text-[13.5px] text-[var(--text-2)]">{c.globalNoOutlook}</p>
+              <div className="flex flex-wrap gap-2">
+                <button type="button" className="btn btn-primary !h-8.5 !px-3.5 text-xs" onClick={() => dispatch({ type: "selectRegion", regionId: "CO-VID" })}>
+                  {c.openVichada}
+                </button>
+                <button type="button" className="btn !h-8.5 !px-3.5 text-xs" onClick={() => dispatch({ type: "selectRegion", regionId: "CO" })}>
+                  {c.openColombia}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <>
+              <div className="grid grid-cols-2 gap-2.5 md:grid-cols-3">
+                <Metric label={c.model} value="Logistic" sub="Fire Harmony v1.0" />
+                <Metric label={c.globalTested} value={fmt(gOutlook[0].n_tested, 0)} />
+                <Metric
+                  label={c.globalBss}
+                  value={gOutlook[0].bss != null ? `${gOutlook[0].bss >= 0 ? "+" : ""}${fmt(gOutlook[0].bss, 2)}` : "—"}
+                  sub={`Lead +1m`}
+                />
+              </div>
+              <section className="border-t border-[var(--line)] pt-5">
+                <h3 className="font-display flex items-center gap-1.5 text-[17px] font-bold tracking-tight text-[var(--text-1)]">
+                  {c.outlook} <InfoTip k="infoOutlook" label={c.outlook} />
+                </h3>
+                <p className="mt-1 max-w-[72ch] text-[13.5px] text-[var(--text-2)]">{c.globalExplain}</p>
+                <div className="mt-4 overflow-x-auto">
+                  <table className="num w-full text-xs">
+                    <thead className="text-[var(--text-3)]">
+                      <tr>
+                        <th className="py-1.5 text-left font-medium">{c.month}</th>
+                        <th className="text-right font-medium">{c.globalProb}</th>
+                        <th className="text-right font-medium">{c.globalClim}</th>
+                        <th className="text-right font-medium">{c.globalBss}</th>
+                        <th className="pl-3 text-left font-medium">{c.alert}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {gOutlook.map((o) => (
+                        <tr key={`${o.target_yr}-${o.target_mo}`} className="border-t border-[var(--line)] transition-colors hover:bg-[var(--surface-hover)]">
+                          <td className="py-2 whitespace-nowrap font-semibold text-[var(--text-1)]">
+                            {monthShort(o.target_mo)} {o.target_yr}
+                          </td>
+                          <td className="text-right font-bold text-[var(--sci)]">{pct(o.p)}</td>
+                          <td className="text-right text-[var(--text-3)]">{pct(o.p_clim)}</td>
+                          <td className="text-right text-[var(--text-2)]">
+                            {o.bss != null ? `${o.bss >= 0 ? "+" : ""}${fmt(o.bss, 2)}` : "—"}
+                          </td>
+                          <td className="pl-3">
+                            <AlertBadge level={gAlert(o.p)} c={c} />
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <p className="t-caption mt-2.5">{c.globalNote}</p>
+                <div className="mt-3 flex flex-wrap gap-2">
+                  <button type="button" className="btn !h-8 !px-3 text-xs" onClick={() => dispatch({ type: "selectRegion", regionId: "CO-VID" })}>
+                    {c.openVichada}
+                  </button>
+                  <button type="button" className="btn !h-8 !px-3 text-xs" onClick={() => dispatch({ type: "selectRegion", regionId: "CO" })}>
+                    {c.openColombia}
+                  </button>
+                </div>
+              </section>
+            </>
+          )}
         </div>
       ) : !f ? (
         <div className="mt-4">

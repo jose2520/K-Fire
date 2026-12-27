@@ -18,11 +18,14 @@ import {
 } from "./contract";
 import {
   computeClimatology,
+  computeGlobalEnso,
   fetchGlobalCells,
   fetchGlobalMonthly,
+  fetchGlobalOutlook,
   fetchGlobalPixels,
   fetchGlobalRegions,
   type GlobalCellsPayload,
+  type GlobalOutlookItem,
   type GlobalPixelsPayload,
 } from "./global";
 import type {
@@ -249,12 +252,25 @@ export function loadOni(): Promise<LoadResult<OniRow[]>> {
 }
 
 export function loadClimate(regionId: string): Promise<LoadResult<ClimateLink>> {
-  return cached(`climate:${regionId}`, () =>
-    mapped(
-      USE_FIXTURE ? fromFixture((f) => f.fixtureClimate(regionId)) : fetchJson<unknown>(`/data/climate/${safeId(regionId)}.json`),
-      normClimate,
-    ),
-  );
+  return cached(`climate:${regionId}`, async () => {
+    if (USE_FIXTURE) return mapped(fromFixture((f) => f.fixtureClimate(regionId)), normClimate);
+    const r = await resolveRegion(regionId);
+    if (r?.origin === "global") {
+      const [mRes, oRes] = await Promise.all([loadMonthly(regionId), loadOni()]);
+      if (mRes.status !== "ok" || oRes.status !== "ok") return { status: "missing" as const };
+      const enso = computeGlobalEnso(mRes.data, oRes.data);
+      return enso ? { status: "ok" as const, data: { enso, wind: [] } } : { status: "missing" as const };
+    }
+    return mapped(fetchJson<unknown>(`/data/climate/${safeId(regionId)}.json`), normClimate);
+  });
+}
+
+export function loadGlobalOutlook(regionId: string): Promise<LoadResult<GlobalOutlookItem[]>> {
+  return cached(`global-outlook:${regionId}`, async () => {
+    const r = await resolveRegion(regionId);
+    if (!r || r.origin !== "global") return { status: "missing" as const };
+    return fetchGlobalOutlook(r);
+  });
 }
 
 export function loadWind(country: string, year: number): Promise<LoadResult<WindRow[]>> {

@@ -7,7 +7,7 @@
  */
 import { classifyZ } from "./contract";
 import { BASELINE } from "./series";
-import type { Bbox, CellRow, ClimatologyRow, GlobalPlaceRow, LoadResult, MonthlyRow, PixelDetection, Region } from "./types";
+import type { Bbox, CellRow, ClimatologyRow, EnsoLink, GlobalPlaceRow, LoadResult, MonthlyRow, OniRow, PixelDetection, Region } from "./types";
 
 /** ISO-3 -> ISO-2 table for major countries (used for flag emojis and Intl.DisplayNames). */
 const ISO3_TO_ISO2: Record<string, string> = {
@@ -96,6 +96,19 @@ interface RawGlobalArea {
   area_km2: number;
 }
 
+export interface GlobalOutlookItem {
+  lead: number;
+  issue_yr: number;
+  issue_mo: number;
+  target_yr: number;
+  target_mo: number;
+  p: number;
+  p_clim: number;
+  bss: number;
+  bss_clim: number;
+  n_tested: number;
+}
+
 interface RawGlobalSeries {
   kind: string;
   id: string;
@@ -108,6 +121,7 @@ interface RawGlobalSeries {
   n: number[];
   j: number[];
   src: number[];
+  outlook?: GlobalOutlookItem[];
 }
 
 function cleanName(name: string): string {
@@ -305,6 +319,112 @@ export function convertGlobalSeries(raw: RawGlobalSeries): MonthlyRow[] {
   return rows;
 }
 
+/** Abramowitz & Stegun 7.1.26 complementary error function for two-tailed p-value. */
+function erfcApprox(x: number): number {
+  const z = Math.abs(x);
+  const t = 1 / (1 + 0.3275911 * z);
+  const poly =
+    t *
+    (0.254829592 +
+      t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+  const res = poly * Math.exp(-z * z);
+  return x >= 0 ? res : 2 - res;
+}
+
+/**
+ * Deterministic Ocean–Climate (ENSO) correlation computed directly from real NOAA ONI
+ * (`oni.json`) and a region's real monthly HFAI `z` series across lags 0–6 months.
+ */
+export function computeGlobalEnso(monthly: MonthlyRow[], oni: OniRow[]): EnsoLink | null {
+  const oniMap = new Map<number, OniRow>();
+  for (const o of oni) {
+    if (o.oni != null) oniMap.set(o.year * 12 + (o.month - 1), o);
+  }
+  const zRows = monthly.filter((r) => r.z != null && Number.isFinite(r.z));
+  if (zRows.length < 36) return null;
+
+  let best: { lag: number; r: number; n: number; pairs: { z: number; phase: OniRow["phase"] }[] } | null = null;
+  for (let lag = 0; lag <= 6; lag++) {
+    const pairs: { x: number; z: number; phase: OniRow["phase"] }[] = [];
+    for (const row of zRows) {
+      const o = oniMap.get(row.year * 12 + (row.month - 1) - lag);
+      if (o && o.oni != null) pairs.push({ x: o.oni, z: row.z as number, phase: o.phase });
+    }
+    if (pairs.length < 36) continue;
+    const n = pairs.length;
+    let mx = 0;
+    let mz = 0;
+    for (const p of pairs) {
+      mx += p.x;
+      mz += p.z;
+    }
+    mx /= n;
+    mz /= n;
+    let sxy = 0;
+    let sxx = 0;
+    let szz = 0;
+    for (const p of pairs) {
+      const dx = p.x - mx;
+      const dz = p.z - mz;
+      sxy += dx * dz;
+      sxx += dx * dx;
+      szz += dz * dz;
+    }
+    const denom = Math.sqrt(sxx * szz);
+    if (!(denom > 0)) continue;
+    const r = Math.max(-0.9999, Math.min(0.9999, sxy / denom));
+    if (!best || Math.abs(r) > Math.abs(best.r)) {
+      best = { lag, r, n, pairs: pairs.map((p) => ({ z: p.z, phase: p.phase })) };
+    }
+  }
+  if (!best) return null;
+
+  const df = best.n - 2;
+  const tStat = Math.abs(best.r) * Math.sqrt(df / Math.max(1e-12, 1 - best.r * best.r));
+  const zNorm = (tStat * (1 - 1 / (4 * df))) / Math.sqrt(1 + (tStat * tStat) / (2 * df));
+  const pVal = Math.max(0, Math.min(1, erfcApprox(zNorm / Math.SQRT2)));
+
+  const meanOf = (phase: OniRow["phase"]): number | null => {
+    const vals = best!.pairs.filter((p) => p.phase === phase).map((p) => p.z);
+    if (!vals.length) return null;
+    return Math.round((vals.reduce((a, b) => a + b, 0) / vals.length) * 1000) / 1000;
+  };
+
+  return {
+    best_lag: best.lag,
+    r: Math.round(best.r * 1000) / 1000,
+    p: Math.round(pVal * 10000) / 10000,
+    n: best.n,
+    mean_z_el_nino: meanOf("el_nino"),
+    mean_z_la_nina: meanOf("la_nina"),
+    mean_z_neutral: meanOf("neutral"),
+  };
+}
+
+const globalRawCache = new Map<string, Promise<LoadResult<RawGlobalSeries>>>();
+
+function fetchGlobalRawSeries(region: Region): Promise<LoadResult<RawGlobalSeries>> {
+  const kind = region.global_kind ?? "country";
+  const gid = region.global_id ?? region.id;
+  const cacheKey = `${kind}:${gid}`;
+  let p = globalRawCache.get(cacheKey);
+  if (!p) {
+    p = fetch(`/api/global/web/series/${encodeURIComponent(kind)}/${encodeURIComponent(webKey(gid))}.json`)
+      .then(async (res): Promise<LoadResult<RawGlobalSeries>> => {
+        if (res.status === 404) return { status: "missing" };
+        if (!res.ok) return { status: "error", message: `HTTP ${res.status}` };
+        const raw = (await res.json()) as RawGlobalSeries;
+        return { status: "ok", data: raw };
+      })
+      .catch((err): LoadResult<RawGlobalSeries> => ({
+        status: "error",
+        message: err instanceof Error ? err.message : String(err),
+      }));
+    globalRawCache.set(cacheKey, p);
+  }
+  return p;
+}
+
 const globalSeriesCache = new Map<string, Promise<LoadResult<MonthlyRow[]>>>();
 
 export function fetchGlobalMonthly(region: Region): Promise<LoadResult<MonthlyRow[]>> {
@@ -313,24 +433,27 @@ export function fetchGlobalMonthly(region: Region): Promise<LoadResult<MonthlyRo
   const cacheKey = `${kind}:${gid}`;
   let p = globalSeriesCache.get(cacheKey);
   if (!p) {
-    p = fetch(`/api/global/web/series/${encodeURIComponent(kind)}/${encodeURIComponent(webKey(gid))}.json`)
-      .then(async (res): Promise<LoadResult<MonthlyRow[]>> => {
-        if (res.status === 404) return { status: "missing" };
-        if (!res.ok) return { status: "error", message: `HTTP ${res.status}` };
-        const raw = (await res.json()) as RawGlobalSeries;
-        const rows = convertGlobalSeries(raw);
-        return rows.length ? { status: "ok", data: rows } : { status: "missing" };
-      })
-      .catch((err): LoadResult<MonthlyRow[]> => ({ status: "error", message: err instanceof Error ? err.message : String(err) }));
+    p = fetchGlobalRawSeries(region).then((res): LoadResult<MonthlyRow[]> => {
+      if (res.status !== "ok") return res;
+      const rows = convertGlobalSeries(res.data);
+      return rows.length ? { status: "ok", data: rows } : { status: "missing" };
+    });
     globalSeriesCache.set(cacheKey, p);
   }
   return p;
 }
 
+export function fetchGlobalOutlook(region: Region): Promise<LoadResult<GlobalOutlookItem[]>> {
+  return fetchGlobalRawSeries(region).then((res): LoadResult<GlobalOutlookItem[]> => {
+    if (res.status !== "ok") return res;
+    const list = Array.isArray(res.data.outlook) ? res.data.outlook : [];
+    return list.length ? { status: "ok", data: list } : { status: "missing" };
+  });
+}
+
 export interface GlobalCellsPayload {
   cells: CellRow[];
   cellSize: number;
-  outline: GeoJSON.FeatureCollection | null;
   fitBbox: Bbox | null;
   mode?: "viewport-l5" | "full-l5" | "full-l4";
 }
@@ -349,8 +472,8 @@ const globalCellsCache = new Map<string, Promise<LoadResult<GlobalCellsPayload>>
 const globalPixelsCache = new Map<string, Promise<LoadResult<GlobalPixelsPayload>>>();
 
 /**
- * Load harmonized global spatial squares (0.15° HD L5 for countries/states and zoomed-in
- * viewports on megacountries/WORLD, 0.35° L4 for global/continental overviews) + place outline.
+ * Load harmonized global spatial squares (0.15° HD L5 with 2003–2022 baseline medians for
+ * countries/states & zoomed-in viewports, 0.35° L4 for global/continental overviews) + mainland fitBbox.
  */
 export function fetchGlobalCells(
   year: number,
@@ -363,7 +486,7 @@ export function fetchGlobalCells(
   const cacheKey = `${year}-${month}:${kind}:${id}:${vKey}`;
   let p = globalCellsCache.get(cacheKey);
   if (!p) {
-    const qs = new URLSearchParams({ year: String(year), month: String(month), kind });
+    const qs = new URLSearchParams({ v: "3", year: String(year), month: String(month), kind });
     if (id) qs.set("id", id);
     if (opts?.viewport) qs.set("viewport", opts.viewport.map((v) => v.toFixed(3)).join(","));
     p = fetch(`/api/global-cells?${qs.toString()}`)
@@ -371,13 +494,12 @@ export function fetchGlobalCells(
         if (res.status === 404) return { status: "missing" };
         if (!res.ok) return { status: "error", message: `HTTP ${res.status}` };
         const raw = (await res.json()) as GlobalCellsPayload | CellRow[];
-        if (Array.isArray(raw)) return { status: "ok", data: { cells: raw, cellSize: 0.35, outline: null, fitBbox: null } };
+        if (Array.isArray(raw)) return { status: "ok", data: { cells: raw, cellSize: 0.35, fitBbox: null } };
         return {
           status: "ok",
           data: {
             cells: Array.isArray(raw.cells) ? raw.cells : [],
             cellSize: typeof raw.cellSize === "number" ? raw.cellSize : 0.35,
-            outline: raw.outline ?? null,
             fitBbox: raw.fitBbox ?? null,
             mode: raw.mode,
           },

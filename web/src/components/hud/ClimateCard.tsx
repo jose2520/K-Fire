@@ -41,11 +41,10 @@ export function ClimateCard({ regionId }: { regionId: string }) {
   const { theme } = useTheme();
   const pal = getThemePalette(theme);
   const region = useRegion();
-  const isGlobal = region?.origin === "global";
   const c = COPY[lang];
-  const res = useLoad(isGlobal ? null : `climate:${regionId}`, () => loadClimate(regionId));
+  const res = useLoad(region ? `climate:${regionId}` : null, () => loadClimate(regionId));
   const e = res?.status === "ok" ? res.data.enso : null;
-  if (isGlobal) return null;
+  if (!region) return null;
 
   return (
     <section aria-label={t("climateLink")} className="border-t border-[var(--line)] px-5 pt-3.5 pb-4">
